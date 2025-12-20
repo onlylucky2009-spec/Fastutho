@@ -143,6 +143,14 @@ class MomentumNexus:
         # Batch Manual Exits
         exits = self.r.smembers("algo:active_manual_exits")
         self.manual_exit_set = {s.decode('utf-8') if isinstance(s, bytes) else s for s in exits}
+        
+    def on_connect(self, ws, response):
+        """WebSocket connect hone par confirmation aur subscription"""
+        logger.info("WebSocket Info: Successfully connected to Kite Ticker.")
+        tokens = list(self.stocks.keys())
+        ws.subscribe(tokens)
+        ws.set_mode(ws.MODE_FULL, tokens)
+        logger.info(f"SUBSCRIPTION: {len(tokens)} tokens subscribed for Momentum Engine.")
 
     def on_ticks(self, ws, ticks):
         """ULTRA HOT PATH: No Redis calls, No blocking logic."""
