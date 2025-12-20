@@ -323,7 +323,8 @@ class BreakoutNexus:
 
     async def background_workers(self):
         """Management thread: Refreshes settings and cleans expired triggers"""
-        asyncio.create_task(hft_db_sync_worker(self.db_queue))
+        # asyncio.create_task(hft_db_sync_worker(self.db_queue))
+        asyncio.create_task(hft_db_sync_worker(self.db_queue, self.user_id))
         while True:
             try:
                 self._sync_dashboard_params()

@@ -143,7 +143,7 @@ class MomentumNexus:
         # Batch Manual Exits
         exits = self.r.smembers("algo:active_manual_exits")
         self.manual_exit_set = {s.decode('utf-8') if isinstance(s, bytes) else s for s in exits}
-        
+
     def on_connect(self, ws, response):
         """WebSocket connect hone par confirmation aur subscription"""
         logger.info("WebSocket Info: Successfully connected to Kite Ticker.")
@@ -305,7 +305,8 @@ class MomentumNexus:
 
     async def background_workers(self):
         """Management loop + Persistence trigger"""
-        asyncio.create_task(hft_db_sync_worker(self.db_queue))
+        # asyncio.create_task(hft_db_sync_worker(self.db_queue))
+        asyncio.create_task(hft_db_sync_worker(self.db_queue, self.user_id))
         while True:
             try:
                 now_time = dt.now(IST).time()

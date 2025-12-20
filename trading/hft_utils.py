@@ -85,10 +85,95 @@ def log_performance(strategy, symbol, trigger_time):
     r_client.hset(f"perf:latency:{strategy}", symbol, f"{latency:.2f}ms")
     logger.info(f"LATENCY | {strategy} | {symbol} | {latency:.2f}ms")
 
-async def hft_db_sync_worker(queue):
+# async def hft_db_sync_worker(queue):
+#     """
+#     Nexus Engines se trades lekar Postgres Database mein save karne wala worker.
+#     Compatible with models.py (CashBreakout, CashBreakdown, MomentumBull, MomentumBear).
+#     """
+#     from trading.models import (
+#         CashBreakoutTrade, CashBreakdownTrade, 
+#         MomentumBullTrade, MomentumBearTrade
+#     )
+#     from django.contrib.auth.models import User
+
+#     logger.info("DB Sync Worker Started...")
+    
+#     # Pre-fetch master user (default user_id 1)
+#     try:
+#         master_user = User.objects.get(id=1)
+#     except Exception:
+#         logger.error("DB Worker Error: User with ID 1 not found. Create a user first.")
+#         return
+
+#     while True:
+#         data = await queue.get()
+#         try:
+#             # Heroku DB stability ke liye connections refresh
+#             close_old_connections()
+            
+#             reason = data.get('reason', '')
+#             side = data.get('side')
+#             symbol = data.get('symbol')
+            
+#             # 1. Strategy Model Selection
+#             model = None
+#             if 'BULL_BREAKOUT' in reason: model = CashBreakoutTrade
+#             elif 'BEAR_BREAKDOWN' in reason: model = CashBreakdownTrade
+#             elif 'MOM_BULL' in reason: model = MomentumBullTrade
+#             elif 'MOM_BEAR' in reason: model = MomentumBearTrade
+
+#             if not model:
+#                 logger.warning(f"DB Worker: Unknown strategy reason '{reason}'")
+#                 continue
+
+#             # 2. Entry Logic (Create new trade)
+#             if "EXIT" not in reason:
+#                 model.objects.create(
+#                     user=master_user,
+#                     symbol=symbol,
+#                     entry_price=data['price'],
+#                     qty=data['qty'],
+#                     order_id=data['oid'],
+#                     sl_price=data.get('sl', 0.0),
+#                     target_price=data.get('target', 0.0),
+#                     initial_risk=data.get('risk', 0.0),
+#                     step_size=data.get('step', 0.0),
+#                     status='OPEN'
+#                 )
+#                 logger.info(f"DB SYNC: Saved Entry for {symbol} ({reason})")
+
+#             # 3. Exit Logic (Update existing trade)
+#             else:
+#                 trade = model.objects.filter(user=master_user, symbol=symbol, status='OPEN').last()
+#                 if trade:
+#                     trade.status = 'EXITED'
+#                     trade.exit_price = data['price']
+                    
+#                     # PnL Calculation
+#                     if trade.entry_price and trade.qty:
+#                         # Agar Entry BUY thi toh Exit SELL hoga (Profit = Exit - Entry)
+#                         # Agar Entry SELL thi toh Exit BUY hoga (Profit = Entry - Exit)
+#                         if side == 'SELL': 
+#                             trade.pnl = round((data['price'] - trade.entry_price) * trade.qty, 2)
+#                         else:
+#                             trade.pnl = round((trade.entry_price - data['price']) * trade.qty, 2)
+                    
+#                     trade.save()
+#                     logger.info(f"DB SYNC: Saved Exit for {symbol} | PnL: {trade.pnl}")
+#                 else:
+#                     logger.warning(f"DB SYNC: Exit triggered but no OPEN trade found for {symbol}")
+
+#         except Exception as e:
+#             logger.error(f"DB Worker Persistence Error: {e}", exc_info=True)
+#         finally:
+#             queue.task_done()
+
+# ... (Keep LUA scripts and MockRedis as is)
+
+async def hft_db_sync_worker(queue, user_id):
     """
     Nexus Engines se trades lekar Postgres Database mein save karne wala worker.
-    Compatible with models.py (CashBreakout, CashBreakdown, MomentumBull, MomentumBear).
+    user_id dynamic pass kiya gaya hai connectivity error se bachne ke liye.
     """
     from trading.models import (
         CashBreakoutTrade, CashBreakdownTrade, 
@@ -96,40 +181,42 @@ async def hft_db_sync_worker(queue):
     )
     from django.contrib.auth.models import User
 
-    logger.info("DB Sync Worker Started...")
+    logger.info(f"DB Sync Worker Started for User ID: {user_id}...")
     
-    # Pre-fetch master user (default user_id 1)
-    try:
-        master_user = User.objects.get(id=1)
-    except Exception:
-        logger.error("DB Worker Error: User with ID 1 not found. Create a user first.")
+    # User fetch with retry logic
+    target_user = None
+    for i in range(5):
+        try:
+            close_old_connections()
+            target_user = User.objects.get(id=user_id)
+            break
+        except Exception as e:
+            logger.warning(f"Retry {i+1}: User fetch failed, waiting 2s... ({e})")
+            await asyncio.sleep(2)
+
+    if not target_user:
+        logger.error(f"FATAL: User {user_id} not found in DB after retries.")
         return
 
     while True:
         data = await queue.get()
         try:
-            # Heroku DB stability ke liye connections refresh
             close_old_connections()
-            
             reason = data.get('reason', '')
             side = data.get('side')
             symbol = data.get('symbol')
             
-            # 1. Strategy Model Selection
             model = None
             if 'BULL_BREAKOUT' in reason: model = CashBreakoutTrade
             elif 'BEAR_BREAKDOWN' in reason: model = CashBreakdownTrade
             elif 'MOM_BULL' in reason: model = MomentumBullTrade
             elif 'MOM_BEAR' in reason: model = MomentumBearTrade
 
-            if not model:
-                logger.warning(f"DB Worker: Unknown strategy reason '{reason}'")
-                continue
+            if not model: continue
 
-            # 2. Entry Logic (Create new trade)
             if "EXIT" not in reason:
                 model.objects.create(
-                    user=master_user,
+                    user=target_user, # Correct user instance
                     symbol=symbol,
                     entry_price=data['price'],
                     qty=data['qty'],
@@ -140,30 +227,16 @@ async def hft_db_sync_worker(queue):
                     step_size=data.get('step', 0.0),
                     status='OPEN'
                 )
-                logger.info(f"DB SYNC: Saved Entry for {symbol} ({reason})")
-
-            # 3. Exit Logic (Update existing trade)
             else:
-                trade = model.objects.filter(user=master_user, symbol=symbol, status='OPEN').last()
+                trade = model.objects.filter(user=target_user, symbol=symbol, status='OPEN').last()
                 if trade:
                     trade.status = 'EXITED'
                     trade.exit_price = data['price']
-                    
-                    # PnL Calculation
                     if trade.entry_price and trade.qty:
-                        # Agar Entry BUY thi toh Exit SELL hoga (Profit = Exit - Entry)
-                        # Agar Entry SELL thi toh Exit BUY hoga (Profit = Entry - Exit)
-                        if side == 'SELL': 
-                            trade.pnl = round((data['price'] - trade.entry_price) * trade.qty, 2)
-                        else:
-                            trade.pnl = round((trade.entry_price - data['price']) * trade.qty, 2)
-                    
+                        trade.pnl = round((data['price'] - trade.entry_price) * trade.qty if side == 'SELL' else (trade.entry_price - data['price']) * trade.qty, 2)
                     trade.save()
-                    logger.info(f"DB SYNC: Saved Exit for {symbol} | PnL: {trade.pnl}")
-                else:
-                    logger.warning(f"DB SYNC: Exit triggered but no OPEN trade found for {symbol}")
 
         except Exception as e:
-            logger.error(f"DB Worker Persistence Error: {e}", exc_info=True)
+            logger.error(f"DB Worker Persistence Error: {e}")
         finally:
             queue.task_done()
