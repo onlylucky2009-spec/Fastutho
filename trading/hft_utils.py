@@ -9,15 +9,30 @@ from django.db import close_old_connections
 
 logger = logging.getLogger("HFT_Utils")
 
-# --- LUA Script for Atomic Trade Limiting ---
-# Isse ensure hota hai ki HFT speed par bhi "Max Trades" limit cross na ho.
+# --- LUA Script 1: Basic Atomic Limit ---
 LUA_INC_LIMIT = """
-local key = KEYS[1]
-local limit = tonumber(ARGV[1])
-local current = tonumber(redis.call('get', key) or "0")
-if current < limit then
-    redis.call('incr', key)
+local current = tonumber(redis.call('get', KEYS[1]) or "0")
+if current < tonumber(ARGV[1]) then
+    redis.call('incr', KEYS[1])
     return current + 1
+else
+    return -1
+end
+"""
+
+# --- LUA Script 2: Dual Limit (Global + Per-Symbol) ---
+# Isse ensure hota hai ki HFT speed par bhi "Max Trades" aur "Per Symbol" limit cross na ho.
+# KEYS[1] = Global key, KEYS[2] = Symbol key
+# ARGV[1] = Global Limit, ARGV[2] = Symbol Limit
+LUA_INC_DUAL_LIMIT = """
+local global_curr = tonumber(redis.call('get', KEYS[1]) or "0")
+local symbol_curr = tonumber(redis.call('get', KEYS[2]) or "0")
+
+if global_curr < tonumber(ARGV[1]) and symbol_curr < tonumber(ARGV[2]) then
+    redis.call('incr', KEYS[1])
+    redis.call('incr', KEYS[2])
+    redis.call('expire', KEYS[2], 86400) -- Auto-delete symbol counter at end of day
+    return 1
 else
     return -1
 end
@@ -31,6 +46,7 @@ class MockRedis:
     def delete(self, *args, **kwargs): return True
     def smembers(self, *args, **kwargs): return set()
     def sadd(self, *args, **kwargs): return True
+    def srem(self, *args, **kwargs): return True
     def hgetall(self, *args, **kwargs): return {}
     def hset(self, *args, **kwargs): return True
     def eval(self, *args, **kwargs): return 1
@@ -72,7 +88,7 @@ def log_performance(strategy, symbol, trigger_time):
 async def hft_db_sync_worker(queue):
     """
     Nexus Engines se trades lekar Postgres Database mein save karne wala worker.
-    Isse HFT execution engine par load nahi padta.
+    Compatible with models.py (CashBreakout, CashBreakdown, MomentumBull, MomentumBear).
     """
     from trading.models import (
         CashBreakoutTrade, CashBreakdownTrade, 
@@ -81,44 +97,73 @@ async def hft_db_sync_worker(queue):
     from django.contrib.auth.models import User
 
     logger.info("DB Sync Worker Started...")
-    user = User.objects.get(id=1) # Default Master User
+    
+    # Pre-fetch master user (default user_id 1)
+    try:
+        master_user = User.objects.get(id=1)
+    except Exception:
+        logger.error("DB Worker Error: User with ID 1 not found. Create a user first.")
+        return
 
     while True:
         data = await queue.get()
         try:
-            # Django connection refresh (Heroku DB safety)
+            # Heroku DB stability ke liye connections refresh
             close_old_connections()
             
             reason = data.get('reason', '')
             side = data.get('side')
+            symbol = data.get('symbol')
             
-            # Model mapping logic
+            # 1. Strategy Model Selection
             model = None
             if 'BULL_BREAKOUT' in reason: model = CashBreakoutTrade
             elif 'BEAR_BREAKDOWN' in reason: model = CashBreakdownTrade
             elif 'MOM_BULL' in reason: model = MomentumBullTrade
             elif 'MOM_BEAR' in reason: model = MomentumBearTrade
 
-            if model and side in ['BUY', 'SELL']:
-                # New entry creation
+            if not model:
+                logger.warning(f"DB Worker: Unknown strategy reason '{reason}'")
+                continue
+
+            # 2. Entry Logic (Create new trade)
+            if "EXIT" not in reason:
                 model.objects.create(
-                    user=user,
-                    symbol=data['symbol'],
+                    user=master_user,
+                    symbol=symbol,
                     entry_price=data['price'],
                     qty=data['qty'],
                     order_id=data['oid'],
+                    sl_price=data.get('sl', 0.0),
+                    target_price=data.get('target', 0.0),
+                    initial_risk=data.get('risk', 0.0),
+                    step_size=data.get('step', 0.0),
                     status='OPEN'
                 )
-            elif model and side in ['EXIT', 'SELL', 'BUY'] and 'EXIT' in reason:
-                # Update existing trade status
-                trade = model.objects.filter(user=user, symbol=data['symbol'], status='OPEN').last()
+                logger.info(f"DB SYNC: Saved Entry for {symbol} ({reason})")
+
+            # 3. Exit Logic (Update existing trade)
+            else:
+                trade = model.objects.filter(user=master_user, symbol=symbol, status='OPEN').last()
                 if trade:
                     trade.status = 'EXITED'
                     trade.exit_price = data['price']
-                    # PnL automatically calculate logic (optional)
+                    
+                    # PnL Calculation
+                    if trade.entry_price and trade.qty:
+                        # Agar Entry BUY thi toh Exit SELL hoga (Profit = Exit - Entry)
+                        # Agar Entry SELL thi toh Exit BUY hoga (Profit = Entry - Exit)
+                        if side == 'SELL': 
+                            trade.pnl = round((data['price'] - trade.entry_price) * trade.qty, 2)
+                        else:
+                            trade.pnl = round((trade.entry_price - data['price']) * trade.qty, 2)
+                    
                     trade.save()
+                    logger.info(f"DB SYNC: Saved Exit for {symbol} | PnL: {trade.pnl}")
+                else:
+                    logger.warning(f"DB SYNC: Exit triggered but no OPEN trade found for {symbol}")
 
         except Exception as e:
-            logger.error(f"DB Worker Persistence Error: {e}")
+            logger.error(f"DB Worker Persistence Error: {e}", exc_info=True)
         finally:
             queue.task_done()
