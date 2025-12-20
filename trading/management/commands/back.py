@@ -17,7 +17,7 @@ IST = pytz.timezone('Asia/Kolkata')
 
 # Constants
 FIXED_SMA_DIVISOR = 1875  # 5 days * 375 minutes per day
-TARGET_SYMBOLS = ["HINDCOPPER", "ABCAPITAL", "RICOAUTO"]
+TARGET_SYMBOLS = ["KPITTECH"]
 
 class Command(BaseCommand):
     help = 'Multi-Stock Backtest: Dynamic 5-Day SMA Benchmark for HINDCOPPER, ABCAPITAL, and RICOAUTO.'
