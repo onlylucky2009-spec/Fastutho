@@ -126,23 +126,43 @@ def control_action(request):
 def engine_settings_view(request, engine_type):
     r = get_redis_client()
     acc = Account.objects.get(user=request.user)
+    
+    # DB Mapping helper
+    db_map = {
+        'bull': 'bull_volume_settings_json',
+        'bear': 'bear_volume_settings_json',
+        'mom_bull': 'mom_bull_volume_settings',
+        'mom_bear': 'mom_bear_volume_settings'
+    }
+    field_name = db_map.get(engine_type)
+
     if request.method == 'POST':
         try:
             settings_data = json.loads(request.body)
+            # 1. Redis update (HFT Engines ke liye)
             r.set(f"algo:settings:{engine_type}", json.dumps(settings_data))
-            if engine_type == 'bull': acc.bull_volume_settings_json = settings_data
-            elif engine_type == 'bear': acc.bear_volume_settings_json = settings_data
-            elif engine_type == 'mom_bull': acc.mom_bull_volume_settings = settings_data
-            elif engine_type == 'mom_bear': acc.mom_bear_volume_settings = settings_data
-            acc.save()
+            
+            # 2. Postgres update (Dashboard/Admin sync ke liye)
+            if field_name:
+                setattr(acc, field_name, settings_data)
+                
+                # Sync individual fields for Admin UI visibility
+                if 'total_trades' in settings_data:
+                    if 'mom' in engine_type: acc.momentum_max_trades = settings_data['total_trades']
+                    elif engine_type == 'bull': acc.breakout_max_trades = settings_data['total_trades']
+                    elif engine_type == 'bear': acc.breakdown_max_trades = settings_data['total_trades']
+                
+                acc.save()
             return JsonResponse({'status': 'success'})
         except Exception as e:
             return JsonResponse({'status': 'error', 'message': str(e)})
-    data = r.get(f"algo:settings:{engine_type}")
-    if data: return JsonResponse(json.loads(data))
-    db_field = f"{engine_type}_volume_settings_json" if 'mom' not in engine_type else f"{engine_type}_volume_settings"
-    return JsonResponse(getattr(acc, db_field) or {})
 
+    # GET: Priority Redis, fallback DB
+    data = r.get(f"algo:settings:{engine_type}")
+    if data:
+        return JsonResponse(json.loads(data))
+    
+    return JsonResponse(getattr(acc, field_name) or {})
 @login_required
 def get_orders(request):
     def fetch_trades(model):
